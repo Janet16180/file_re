@@ -8,6 +8,9 @@ on:
     tags:
       - '*'
   pull_request:
+    # ready_for_review reruns the workflow, this time with the tests, when a
+    # draft pull request is marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
@@ -55,7 +58,7 @@ jobs:
           name: wheels-linux-${{ matrix.platform.target }}
           path: ${{ github.workspace }}/file_re/dist
       - name: pytest
-        if: ${{ startsWith(matrix.platform.target, 'x86_64') }}
+        if: ${{ github.event.pull_request.draft != true && startsWith(matrix.platform.target, 'x86_64') }}
         shell: bash
         run: |
           set -e
@@ -65,7 +68,7 @@ jobs:
           pip install pytest
           pytest
       - name: pytest
-        if: ${{ !startsWith(matrix.platform.target, 'x86') && matrix.platform.target != 'ppc64' }}
+        if: ${{ github.event.pull_request.draft != true && (!startsWith(matrix.platform.target, 'x86') && matrix.platform.target != 'ppc64') }}
         uses: uraimo/run-on-arch-action@v2
         with:
           arch: ${{ matrix.platform.target }}
@@ -112,7 +115,7 @@ jobs:
           name: wheels-musllinux-${{ matrix.platform.target }}
           path: ${{ github.workspace }}/file_re/dist
       - name: pytest
-        if: ${{ startsWith(matrix.platform.target, 'x86_64') }}
+        if: ${{ github.event.pull_request.draft != true && startsWith(matrix.platform.target, 'x86_64') }}
         uses: addnab/docker-run-action@v3
         with:
           image: alpine:latest
@@ -126,7 +129,7 @@ jobs:
             pip install pytest
             pytest
       - name: pytest
-        if: ${{ !startsWith(matrix.platform.target, 'x86') }}
+        if: ${{ github.event.pull_request.draft != true && !startsWith(matrix.platform.target, 'x86') }}
         uses: uraimo/run-on-arch-action@v2
         with:
           arch: ${{ matrix.platform.target }}
@@ -170,7 +173,7 @@ jobs:
           name: wheels-windows-${{ matrix.platform.target }}
           path: ${{ github.workspace }}/file_re/dist
       - name: pytest
-        if: ${{ !startsWith(matrix.platform.target, 'aarch64') }}
+        if: ${{ github.event.pull_request.draft != true && !startsWith(matrix.platform.target, 'aarch64') }}
         shell: bash
         run: |
           set -e
@@ -185,9 +188,9 @@ jobs:
     strategy:
       matrix:
         platform:
-          - runner: macos-14
+          - runner: macos-15
             target: x86_64
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64
     steps:
       - uses: actions/checkout@v4
@@ -207,7 +210,7 @@ jobs:
           name: wheels-macos-${{ matrix.platform.target }}
           path: ${{ github.workspace }}/file_re/dist
       - name: pytest
-        if: matrix.platform.target == 'aarch64'
+        if: ${{ github.event.pull_request.draft != true && matrix.platform.target == 'aarch64' }}
         run: |
           set -e
           python3 -m venv .venv
