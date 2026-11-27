@@ -91,3 +91,34 @@ def test_windowed_findall_no_overlapping_matches():
     content = resource.read_text(encoding="utf-8")
     re_results = stdlib_re.findall(pattern, content)
     assert len(re_results) == len(results)
+
+
+def test_findall_with_one_group_returns_strings(tmp_path):
+    """Like ``re.findall``: the group's text, not a tuple of one."""
+    import re as stdlib_re
+
+    path = tmp_path / "f.txt"
+    text = "id=1 name=a\nid=22\nname=b id=333\n"
+    path.write_text(text)
+    compiled = file_re.compile(r"id=(\d+)")
+    for n in (None, 1, 2):
+        for threads in (1, 2):
+            got = file_re.findall(r"id=(\d+)", path, max_span_lines=n, threads=threads)
+            assert got == stdlib_re.findall(r"id=(\d+)", text) == ["1", "22", "333"]
+            assert compiled.findall(path, n, threads=threads) == got
+    # A named group counts like any other.
+    assert file_re.findall(r"name=(?P<n>\w)", path) == ["a", "b"]
+    # No group: whole matches. Two groups: tuples.
+    assert file_re.findall(r"id=\d+", path) == ["id=1", "id=22", "id=333"]
+    assert file_re.findall(r"(id)=(\d)", path) == [("id", "1"), ("id", "2"), ("id", "3")]
+    # A non-capturing group is not a group.
+    assert file_re.findall(r"(?:id)=\d+", path) == ["id=1", "id=22", "id=333"]
+
+
+def test_findall_one_group_that_did_not_participate_is_none(tmp_path):
+    path = tmp_path / "f.txt"
+    path.write_text("a1 b a2\n")
+    # ``re.findall`` gives "" here; file_re reports such a group as None
+    # everywhere (see test_findall_none_groups).
+    assert file_re.findall(r"a(\d)|b", path) == ["1", None, "2"]
+    assert file_re.findall(r"a(\d)|b", path, max_span_lines=1, threads=2) == ["1", None, "2"]

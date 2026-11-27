@@ -28,7 +28,7 @@ match = file_re.search(r"ERROR: (?P<msg>.+)", "server.log")
 if match:
     print(match.group("msg"))
 
-# Transparent .gz and .xz support.
+# Transparent .gz, .xz, .zst and .bz2 support.
 phones = file_re.findall(r"(\d{3})-(\d{3})-(\d{4})", "contacts.txt.gz")
 
 # Lazy iteration with bounded memory.
@@ -45,14 +45,18 @@ for m in file_re.finditer(r"\bERROR\b", "huge.log", max_span_lines=1):
 ### Supported API
 
 - `file_re.search`, `file_re.match`, `file_re.findall`, `file_re.finditer`
+- `file_re.scan(path, {name: pattern, ...})` for several patterns in one
+  pass, and `threads=` on `scan`, `findall` and `finditer`
 - `file_re.compile(pattern, flags=0)` returning a reusable `Pattern`
 - `flags` keyword accepting `re.IGNORECASE`, `re.MULTILINE`, `re.DOTALL`,
-  `re.VERBOSE`, `re.UNICODE`, and `re.ASCII` (with Rust-specific
-  divergence notes in the docs)
+  `re.VERBOSE`, `re.UNICODE`, and `re.ASCII`
+- `encoding=` (`utf-8`, `ascii`, `latin-1`, `cp1252`) and
+  `errors="replace"`
+- `Match.lineno`, `Match.line` and `Match.byte_span()` besides what
+  `re.Match` has
 
 See the full [documentation](https://janet16180.github.io/file_re/) for the
-large-file guide, flag parity details, and the 1.x to 2.0 migration
-guide.
+large-file guide, flag parity details, and the migration guides.
 
 ## License
 

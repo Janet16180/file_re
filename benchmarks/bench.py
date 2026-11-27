@@ -14,7 +14,15 @@ F, GZ = D + "/big.log", D + "/big.log.gz"
 SPARSE = r"ERROR: (\w+) failed code=(\d+)"
 DENSE = r"id=(\d+)"
 ML = r"BEGIN TXN id=(\d+)\n(?:.*\n){0,3}END TXN"
+# No literal for a prefilter to find, so the regex engine itself is the cost.
+SLOW = r"(\w+) (\w+) id=\d+5 ip=[\d.]+7$"
+# Crosses line ends unless the engine knows a line-mode match cannot.
+SPACE = r"code=\d+\s+user=[^ ]+"
+# Can match any number of line ends, so it really needs the whole file.
+UNBOUNDED = r"END TXN\s+\S+ \S+ ERROR"
 MULTI = [SPARSE, r"BEGIN TXN id=(\d+)", r"ip=10\.0\.7\.(\d+)", r"timeout retry (\w+)", r"user=u(\d+)5\b"]
+
+NAMED = {f"p{i}": p for i, p in enumerate(MULTI)}
 
 def py_full(p, path=F):
     with open(path, encoding="utf-8") as f: return len(re.findall(p, f.read()))
@@ -62,6 +70,24 @@ cases = {
  "multi5 py full":              py_multi_full,
  "multi5 fr line x5 passes":    lambda: sum(len(file_re.findall(p, F, max_span_lines=1)) for p in MULTI),
  "multi5 fr full x5 passes":    lambda: sum(len(file_re.findall(p, F)) for p in MULTI),
+ "multi5 fr line scan":         lambda: sum(1 for _ in file_re.scan(F, NAMED, max_span_lines=1)),
+ "multi5 fr line scan t4":      lambda: sum(1 for _ in file_re.scan(F, NAMED, max_span_lines=1, threads=4)),
+ "multi5 fr line scan t8":      lambda: sum(1 for _ in file_re.scan(F, NAMED, max_span_lines=1, threads=8)),
+ "multi5 fr full scan":         lambda: sum(1 for _ in file_re.scan(F, NAMED)),
+ "multi5 fr full scan t5":      lambda: sum(1 for _ in file_re.scan(F, NAMED, threads=5)),
+ "sparse fr line findall t4":   lambda: len(file_re.findall(SPARSE, F, max_span_lines=1, threads=4)),
+ "dense fr line findall t4":    lambda: len(file_re.findall(DENSE, F, max_span_lines=1, threads=4)),
+ "dense fr line finditer t4":   lambda: sum(1 for _ in file_re.finditer(DENSE, F, max_span_lines=1, threads=4)),
+ "ml fr window5 findall t4":    lambda: len(file_re.findall(ML, F, max_span_lines=5, threads=4)),
+ "gz fr line scan t4":          lambda: sum(1 for _ in file_re.scan(GZ, NAMED, max_span_lines=1, threads=4)),
+ "slow fr line findall":        lambda: len(file_re.findall(SLOW, F, re.M, max_span_lines=1)),
+ "slow fr line findall t8":     lambda: len(file_re.findall(SLOW, F, re.M, max_span_lines=1, threads=8)),
+ "slow py full findall":        lambda: len(re.findall(SLOW, open(F, encoding="utf-8").read(), re.M)),
+ "space fr line findall":       lambda: len(file_re.findall(SPACE, F, max_span_lines=1)),
+ "sparse fr full findall t4":   lambda: len(file_re.findall(SPARSE, F, threads=4)),
+ "ml fr full findall t4":       lambda: len(file_re.findall(ML, F, threads=4)),
+ "unbounded fr full findall":   lambda: len(file_re.findall(UNBOUNDED, F)),
+ "unbounded py full findall":   lambda: py_full(UNBOUNDED),
 }
 name = sys.argv[1]
 t = time.perf_counter(); n = cases[name](); dt = time.perf_counter() - t

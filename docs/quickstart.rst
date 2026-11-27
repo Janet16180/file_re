@@ -56,6 +56,22 @@ findall and finditer
 ``finditer`` yields matches lazily and is the recommended choice when the
 number of matches is large or unknown.
 
+``findall`` returns what :func:`re.findall` returns: whole matches for a
+pattern without groups, the group's text for a pattern with one group,
+and tuples for a pattern with several.
+
+Besides what :class:`re.Match` has, a match knows where it is in the
+file: ``match.lineno`` is the number of its line, ``match.line`` the
+whole line, and ``match.byte_span()`` its position in the file's bytes.
+
+.. code-block:: python
+
+   for match in file_re.finditer(r"timeout", "server.log", max_span_lines=1):
+       print(f"{match.lineno}: {match.line}")
+
+Files are read as UTF-8; pass ``encoding="latin-1"`` or
+``encoding="cp1252"`` for older files.
+
 Compiled patterns
 -----------------
 
@@ -89,7 +105,7 @@ See :doc:`guides/flags` for details and divergences from :mod:`re`.
 Compressed files
 ----------------
 
-``.gz`` and ``.xz`` files are decoded transparently — no special call is
+``.gz``, ``.xz``, ``.zst`` and ``.bz2`` files are decoded transparently — no special call is
 needed:
 
 .. code-block:: python

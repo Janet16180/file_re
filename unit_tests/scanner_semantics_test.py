@@ -10,14 +10,17 @@ import time
 import pytest
 
 from file_re import file_re
-from file_re._file_re import _set_block_size
+from file_re._file_re import _set_block_adapt, _set_block_size
 
 
 @pytest.fixture(params=[1, 5, 256 * 1024], ids=lambda b: f"block{b}")
 def block_size(request):
-    previous = _set_block_size(request.param)
+    # Small blocks are there to put chunk boundaries everywhere, so chunks
+    # must not grow with the window.
+    previous = _set_block_size(request.param), _set_block_adapt(request.param > 64)
     yield request.param
-    _set_block_size(previous)
+    _set_block_size(previous[0])
+    _set_block_adapt(previous[1])
 
 
 def spans(pattern, path, flags=0, n=None):

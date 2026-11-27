@@ -33,8 +33,8 @@ Supported flags
      - Default-on; no-op.
      - Unicode character classes are always on in Rust's ``regex``.
    * - :data:`re.ASCII` (``re.A``)
-     - ``unicode(false)``; emits :class:`UserWarning` on first use.
-     - **Divergent**; see below.
+     - The escapes it affects are rewritten.
+     - As in :mod:`re`, with two differences; see below.
    * - :data:`re.DEBUG`
      - Ignored; emits :class:`UserWarning`.
      - Rust ``regex`` has no equivalent debug output.
@@ -61,23 +61,42 @@ Rust-vs-Python divergences
 ``re.ASCII``
 ~~~~~~~~~~~~
 
-In CPython, :data:`re.ASCII` scopes ``\w``, ``\s``, ``\d``, and ``\b``
-to ASCII for the patterns that use them. The Rust ``regex`` crate has
-no equivalent scoping: it only exposes an all-or-nothing
-``unicode(false)`` switch that turns off Unicode interpretation for the
-entire pattern. ``file_re`` translates :data:`re.ASCII` to
-``unicode(false)``, which is broader than what :mod:`re` does.
+:data:`re.ASCII` means what it means in :mod:`re`: ``\w``, ``\W``,
+``\d``, ``\D``, ``\s``, ``\S`` and ``\b`` go by ASCII only, also inside
+a character class such as ``[\w-]``. Everything else is
+unaffected: ``.``, literals and other classes still match any Unicode
+character.
 
-In practice the results are usually equivalent for ASCII-only input,
-but patterns that mix ASCII and non-ASCII character classes will not
-behave identically. To surface this, ``file_re`` emits a
-:class:`UserWarning` the first time ``re.ASCII`` is used in a process:
+.. code-block:: python
 
-.. code-block:: text
+   import re
+   from file_re import file_re
 
-   UserWarning: re.ASCII in file_re disables Unicode character class
-   matching entirely (Rust regex semantics); this is broader than
-   Python's re.ASCII.
+   # File: "naïve café\n"
+   file_re.findall(r"\w+", path)                  # ['naïve', 'café']
+   file_re.findall(r"\w+", path, flags=re.ASCII)  # ['na', 've', 'caf']
+   file_re.findall(r"caf.", path, flags=re.ASCII)  # ['café']
+
+The Rust ``regex`` crate can only switch Unicode off for a whole
+pattern, which would make ``.`` match single bytes, so ``file_re``
+instead writes the affected escapes out before compiling: ``\w`` becomes
+``[a-zA-Z0-9_]``, ``\b`` an ASCII word boundary, and so on.
+``Pattern.pattern`` is still the pattern as you wrote it. A group written
+``(?u:...)`` keeps Unicode classes inside it, as in :mod:`re`. Python's
+inline form of the flag, ``(?a)``, is not understood by the Rust parser;
+pass ``flags=re.ASCII`` instead.
+
+Two differences remain.
+
+``\B`` is not supported together with :data:`re.ASCII` and raises
+:class:`ValueError`: the Rust engine has no ASCII "not a word boundary"
+for patterns that match whole characters. Drop the flag, or write the
+pattern without ``\B``. Without the flag ``\B`` works as usual.
+
+Together with :data:`re.IGNORECASE`, Python
+ignores case for ASCII letters only: ``é`` does not match ``É``.
+``file_re`` keeps ignoring case for all letters, so there ``é`` matches
+``É``, ``k`` matches ``K`` (the Kelvin sign) and ``s`` matches ``ſ``.
 
 ``re.LOCALE``
 ~~~~~~~~~~~~~
@@ -119,3 +138,15 @@ handled by the Rust ``regex`` crate directly and are always supported
 regardless of the ``flags`` keyword. The underlying compiler uses
 ``RegexBuilder``, so keyword flags and inline directives compose
 predictably.
+
+``$`` without ``re.MULTILINE``
+------------------------------
+
+Without :data:`re.MULTILINE`, ``$`` matches only at the very end of the
+file. :mod:`re` also lets it match just before a final newline, so
+``re.search(r"end$", "the end\n")`` finds a match where ``file_re`` on a
+file with the same content does not. Use ``\n?$``, or
+:data:`re.MULTILINE`, if the file may end with a newline.
+
+This holds in every ``max_span_lines`` mode: the end of a line or of the
+window is not the end of the file.

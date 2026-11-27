@@ -18,7 +18,13 @@ configuration files to 50 GB compressed logs.
   same shape as `re`.
 - A `max_span_lines` knob: `None` for full-file scans, `1` for
   line-by-line streaming, and `N` for a sliding N-line window.
-- Transparent `.gz` and `.xz` decompression — no special call needed.
+- `scan` to look for several named patterns in one pass, and `threads=`
+  to read and search a large file in parallel.
+- Every match knows its line number, its whole line and its byte offsets
+  in the file.
+- `encoding=` for UTF-8, ASCII, Latin-1 and Windows-1252 files.
+- Transparent `.gz`, `.xz`, `.zst` and `.bz2` decompression — no special
+  call needed.
 - Proper `re.Match` semantics, including `None` for non-participating
   groups.
 - GIL released during IO and regex work, so `file_re` plays well with
@@ -59,7 +65,7 @@ for match in file_re.finditer(r"\bERROR\b", log):
 ```python
 from file_re import file_re
 
-# .gz and .xz are decoded transparently.
+# .gz, .xz, .zst and .bz2 are decoded transparently.
 matches = file_re.findall(r"(\d{3})-(\d{3})-(\d{4})", "logs/2026-04.log.gz")
 ```
 
@@ -76,8 +82,18 @@ match = file_re.search(
 )
 ```
 
-`re.ASCII`, `re.DEBUG`, and `re.LOCALE` have Rust-specific semantics;
-see the [flags guide](https://janet16180.github.io/file_re/guides/flags.html).
+`re.ASCII` works as in `re`. `re.DEBUG` is ignored and `re.LOCALE` is
+rejected; see the [flags guide](https://janet16180.github.io/file_re/guides/flags.html).
+
+### Lines, byte offsets and encodings
+
+```python
+for m in file_re.finditer(r"timeout", "server.log", max_span_lines=1):
+    print(m.lineno, m.line)      # line number and the whole line
+    print(m.byte_span())         # where it is in the file's bytes
+
+file_re.findall(r"Größe: (\d+)", "legacy.log", encoding="cp1252")
+```
 
 ### Compiled patterns
 
@@ -110,7 +126,16 @@ for match in file_re.finditer(pattern, "huge.log", max_span_lines=5):
     handle(match)
 ```
 
-For 50 GB logs, the recommended pattern is a process pool — each worker
+Several patterns can share one pass, and a plain file can be read and
+searched by several threads:
+
+```python
+patterns = {"err": r"ERROR: (\w+)", "txn": r"BEGIN TXN id=(\d+)"}
+for name, match in file_re.scan("huge.log", patterns, max_span_lines=5, threads=8):
+    handle(name, match)
+```
+
+For many files, or compressed ones, the recommended pattern is a process pool — each worker
 holds a bounded window, so total resident memory stays flat:
 
 ```python
@@ -131,6 +156,15 @@ if __name__ == "__main__":
 
 See the [large files guide](https://janet16180.github.io/file_re/guides/large_files.html)
 for details.
+
+## Migrating from 2.x
+
+3.0 replaces the scanning engine and adds `scan`, `threads=`,
+`max_memory=`, `errors="replace"`, `encoding=`, `.zst`/`.bz2`, and a
+Rust `Match` with `lineno`, `line` and byte offsets. Most calls keep
+working; `findall` with one group now returns strings instead of
+1-tuples, and that and the other results that can differ are listed in
+<https://janet16180.github.io/file_re/guides/migration_2_to_3.html>.
 
 ## Migrating from 1.x
 
