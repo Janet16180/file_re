@@ -107,6 +107,7 @@ fn effective_lines(patterns: &[Arc<Compiled>], max_lines: Option<usize>) -> Opti
 }
 
 fn open_engine(
+    py: Python<'_>,
     file_path: &Path,
     patterns: &[Arc<Compiled>],
     args: ScanArgs<'_>,
@@ -114,12 +115,15 @@ fn open_engine(
 ) -> PyResult<Engine> {
     let mut options = args.options(batch)?;
     options.max_lines = effective_lines(patterns, options.max_lines);
-    let input = read_file::open(file_path).map_err(|e| io_to_py(e, file_path))?;
     let regs = patterns
         .iter()
         .map(|c| c.searcher_for(options.max_lines).clone())
         .collect();
-    Ok(Engine::new(input, regs, &options))
+    // Opening can block for as long as another thread pleases: a FIFO
+    // waits for a writer, and that writer may be a Python thread of this
+    // process, which needs the GIL to get there.
+    py.detach(|| read_file::open(file_path).map(|input| Engine::new(input, regs, &options)))
+        .map_err(|e| io_to_py(e, file_path))
 }
 
 /// The next match, searching (without the GIL) as far as needed. `path`
@@ -452,7 +456,7 @@ fn search_impl(
     anchored: bool,
 ) -> PyResult<Option<Match>> {
     // One match is wanted, so do not search past it.
-    let mut engine = open_engine(file_path, std::slice::from_ref(compiled), args, 1)?;
+    let mut engine = open_engine(py, file_path, std::slice::from_ref(compiled), args, 1)?;
     let hit = if anchored {
         py.detach(|| engine.match_start())
             .map_err(|e| io_to_py(e, file_path))?
@@ -469,6 +473,7 @@ fn findall_impl<'py>(
     args: ScanArgs<'_>,
 ) -> PyResult<Bound<'py, PyList>> {
     let mut engine = open_engine(
+        py,
         file_path,
         std::slice::from_ref(compiled),
         args,
@@ -489,11 +494,18 @@ fn findall_impl<'py>(
 }
 
 fn finditer_impl(
+    py: Python<'_>,
     compiled: Arc<Compiled>,
     file_path: &Path,
     args: ScanArgs<'_>,
 ) -> PyResult<MatchIter> {
-    let engine = open_engine(file_path, std::slice::from_ref(&compiled), args, ITER_BATCH)?;
+    let engine = open_engine(
+        py,
+        file_path,
+        std::slice::from_ref(&compiled),
+        args,
+        ITER_BATCH,
+    )?;
     Ok(MatchIter {
         compiled,
         path: file_path.to_path_buf(),
@@ -558,6 +570,7 @@ fn _findall<'py>(
 #[pyo3(signature = (regex, file_path, flags=0, *, max_span_lines=None, threads=1, max_memory=None, errors="strict", encoding="utf-8"))]
 #[allow(clippy::too_many_arguments)]
 fn _finditer(
+    py: Python<'_>,
     regex: &str,
     file_path: PathBuf,
     flags: u32,
@@ -568,6 +581,7 @@ fn _finditer(
     encoding: &str,
 ) -> PyResult<MatchIter> {
     Pattern::cached(regex, flags)?.finditer(
+        py,
         file_path,
         max_span_lines,
         threads,
@@ -583,6 +597,7 @@ fn _finditer(
 #[pyo3(signature = (file_path, names, patterns, *, max_span_lines=None, threads=1, max_memory=None, errors="strict", encoding="utf-8"))]
 #[allow(clippy::too_many_arguments)]
 fn _scan(
+    py: Python<'_>,
     file_path: PathBuf,
     names: Vec<Py<PyAny>>,
     patterns: Vec<PyRef<'_, Pattern>>,
@@ -605,7 +620,7 @@ fn _scan(
         errors,
         encoding,
     };
-    let engine = open_engine(&file_path, &compiled, args, ITER_BATCH)?;
+    let engine = open_engine(py, &file_path, &compiled, args, ITER_BATCH)?;
     Ok(ScanIter {
         names,
         compiled,
@@ -746,8 +761,10 @@ impl Pattern {
     }
 
     #[pyo3(signature = (file_path, max_span_lines=None, *, threads=1, max_memory=None, errors="strict", encoding="utf-8"))]
+    #[allow(clippy::too_many_arguments)]
     fn finditer(
         &self,
+        py: Python<'_>,
         file_path: PathBuf,
         max_span_lines: Option<usize>,
         threads: usize,
@@ -762,7 +779,7 @@ impl Pattern {
             errors,
             encoding,
         };
-        finditer_impl(self.compiled.clone(), &file_path, args)
+        finditer_impl(py, self.compiled.clone(), &file_path, args)
     }
 
     fn __repr__(&self) -> String {

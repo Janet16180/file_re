@@ -645,6 +645,64 @@ def test_ctrl_c_ends_a_scan_that_would_not_end(tmp_path, threads, mode):
     assert float(seconds) < 5
 
 
+_SAME_PROCESS_WRITER_SCRIPT = """
+    import sys, threading, time
+    from file_re import file_re
+    path, mode, threads = sys.argv[1], sys.argv[2], int(sys.argv[3])
+
+    def write():
+        # Python code, so it needs the GIL to open its end of the pipe.
+        time.sleep(0.2)
+        with open(path, "w") as f:
+            f.write("one\\nhit two\\n")
+
+    threading.Thread(target=write).start()
+    kw = {"max_span_lines": 1}
+    if mode == "search":
+        found = file_re.search("hit", path, **kw).span()
+    elif mode == "match":
+        found = file_re.match("one", path, **kw).span()
+    elif mode == "findall":
+        found = file_re.findall("hit", path, threads=threads, **kw)
+    elif mode == "finditer":
+        found = [m.span() for m in file_re.finditer("hit", path, threads=threads, **kw)]
+    elif mode == "scan":
+        found = [(n, m.span()) for n, m in file_re.scan(path, {"a": "hit"}, threads=threads, **kw)]
+    elif mode == "compiled":
+        found = [m.span() for m in file_re.compile("hit").finditer(path, threads=threads, **kw)]
+    elif mode == "whole":
+        # A pattern that can span any number of lines: whole-file mode.
+        found = file_re.findall(r"hit\\s+\\w+", path)
+    print(found)
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a named pipe")
+@pytest.mark.parametrize(
+    "mode, expected",
+    [
+        ("search", "(4, 7)"),
+        ("match", "(0, 3)"),
+        ("findall", "['hit']"),
+        ("finditer", "[(4, 7)]"),
+        ("scan", "[('a', (4, 7))]"),
+        ("compiled", "[(4, 7)]"),
+        ("whole", "['hit two']"),
+    ],
+)
+@pytest.mark.parametrize("threads", [1, 3])
+def test_opening_a_pipe_lets_other_python_threads_run(tmp_path, mode, expected, threads):
+    """Opening a FIFO waits for a writer. When the writer is a Python thread
+    of the same process, holding the GIL while waiting would deadlock."""
+    if mode in ("search", "match", "whole") and threads > 1:
+        pytest.skip("no threads argument")
+    fifo = tmp_path / "pipe.log"
+    os.mkfifo(fifo)
+    # A deadlock makes the subprocess run into the timeout.
+    out = run_script(_SAME_PROCESS_WRITER_SCRIPT, fifo, mode, threads, timeout=30)
+    assert out.strip() == expected
+
+
 @pytest.mark.parametrize("threads", [1, 4])
 def test_ctrl_c_ends_findall_on_a_large_file(tmp_path, threads):
     path = tmp_path / "big.log"
