@@ -1,10 +1,16 @@
-from pathlib import Path
-from typing import Any, Iterator, List, Optional, Tuple, Union
+import codecs
+import os
+from typing import Iterator, List, Optional, Tuple, Union
 
 from ._file_re import Pattern as _RustPattern
 from .match import Match
 
-_PathLike = Union[str, Path]
+_PathLike = Union[str, "os.PathLike[str]"]
+
+_ERRORS = ("strict", "replace")
+
+# Names as `codecs.lookup` reports them.
+_ENCODINGS = ("utf-8", "ascii", "iso8859-1", "cp1252")
 
 
 def _validate_span_lines(max_span_lines: Optional[int]) -> None:
@@ -12,52 +18,31 @@ def _validate_span_lines(max_span_lines: Optional[int]) -> None:
         raise ValueError("max_span_lines must be >= 1")
 
 
-def _to_str_path(file_path: _PathLike) -> str:
-    if isinstance(file_path, Path):
-        return str(file_path)
-    return file_path
-
-
-def _wrap_match(result: Any) -> Optional[Match]:
-    if result is None:
-        return None
-    return Match(
-        match_str=result.match_str,
-        start=result.start,
-        end=result.end,
-        matchs_list=result.groups,
-        matchs_dict=result.named_groups,
-    )
-
-
-def _post_process_findall(
-    match_list: List[List[Optional[str]]],
-) -> Union[List[Optional[str]], List[Tuple[Optional[str], ...]]]:
-    if not match_list:
-        return match_list
-    if len(match_list[0]) == 1:
-        return [item for sublist in match_list for item in sublist]
-    return [tuple(sublist[1:]) for sublist in match_list]
-
-
-class _MatchIterator:
-    """
-    Adapter that converts Rust ``_file_re.MatchIter`` outputs into Python
-    :class:`Match` objects. Iteration is lazy; the underlying file handle
-    is held open by the Rust iterator until exhaustion or garbage collection.
-    """
-
-    def __init__(self, rust_iter: Any) -> None:
-        self._iter = rust_iter
-
-    def __iter__(self) -> "_MatchIterator":
-        return self
-
-    def __next__(self) -> Match:
-        result = next(self._iter)
-        wrapped = _wrap_match(result)
-        assert wrapped is not None
-        return wrapped
+def _validate_scan_args(
+    max_span_lines: Optional[int],
+    threads: int = 1,
+    max_memory: Optional[int] = None,
+    errors: str = "strict",
+    encoding: str = "utf-8",
+) -> str:
+    """Check the arguments; return the canonical name of ``encoding``."""
+    _validate_span_lines(max_span_lines)
+    if threads < 0:
+        raise ValueError("threads must be >= 0")
+    if max_memory is not None and max_memory <= 0:
+        raise ValueError("max_memory must be >= 1")
+    if errors not in _ERRORS:
+        raise ValueError(f"errors must be 'strict' or 'replace', not {errors!r}")
+    try:
+        name = codecs.lookup(encoding).name
+    except (LookupError, TypeError):
+        name = None
+    if name not in _ENCODINGS:
+        raise ValueError(
+            "encoding must be 'utf-8', 'ascii', 'latin-1' or 'cp1252' "
+            f"(or another name for one of them), not {encoding!r}"
+        )
+    return name
 
 
 class Pattern:
@@ -115,19 +100,31 @@ class Pattern:
         self,
         file_path: _PathLike,
         max_span_lines: Optional[int] = None,
+        *,
+        errors: str = "strict",
+        encoding: str = "utf-8",
     ) -> Optional[Match]:
         """
         Scan the file and return the first match anywhere.
 
         Parameters
         ----------
-        file_path : str or pathlib.Path
-            Path to the target file. Gzip (``.gz``) and xz (``.xz``)
-            archives are decoded transparently.
+        file_path : str or os.PathLike
+            Path to the target file. ``.gz``, ``.xz``, ``.zst`` and
+            ``.bz2`` archives are decoded transparently.
         max_span_lines : int or None, optional
-            Controls how much of the file is held in memory.
-            ``None`` (default) loads the whole file; ``1`` scans line by
-            line; ``N > 1`` uses a sliding ``N``-line window.
+            How many lines a match may span. ``None`` (default) means
+            any number, which loads the whole file unless the pattern
+            itself cannot span more than a few lines; ``1`` scans line
+            by line; ``N > 1`` lets a match span at most ``N`` lines.
+        errors : {"strict", "replace"}, optional
+            What to do with bytes that cannot be decoded: raise
+            :class:`OSError` (default) or read each invalid sequence as
+            U+FFFD.
+        encoding : str, optional
+            How the file's bytes are decoded: ``"utf-8"`` (default),
+            ``"ascii"``, ``"latin-1"`` or ``"cp1252"``, under any name
+            :mod:`codecs` knows them by.
 
         Returns
         -------
@@ -137,28 +134,36 @@ class Pattern:
         Raises
         ------
         ValueError
-            If ``max_span_lines`` is provided and not ``>= 1``.
+            If ``max_span_lines`` is provided and not ``>= 1``, or
+            ``errors`` or ``encoding`` is not one of the supported ones.
         OSError
             If the file cannot be opened or read.
         """
-        _validate_span_lines(max_span_lines)
-        return _wrap_match(
-            self._rust_pattern.search(_to_str_path(file_path), max_span_lines)
+        encoding = _validate_scan_args(max_span_lines, errors=errors, encoding=encoding)
+        return self._rust_pattern.search(
+            file_path, max_span_lines, errors=errors, encoding=encoding
         )
 
     def match(
         self,
         file_path: _PathLike,
         max_span_lines: Optional[int] = None,
+        *,
+        errors: str = "strict",
+        encoding: str = "utf-8",
     ) -> Optional[Match]:
         """
         Match the pattern anchored at the start of the file.
 
         Parameters
         ----------
-        file_path : str or pathlib.Path
+        file_path : str or os.PathLike
             Path to the target file.
         max_span_lines : int or None, optional
+            See :meth:`search`.
+        errors : {"strict", "replace"}, optional
+            See :meth:`search`.
+        encoding : str, optional
             See :meth:`search`.
 
         Returns
@@ -170,62 +175,99 @@ class Pattern:
         Raises
         ------
         ValueError
-            If ``max_span_lines`` is provided and not ``>= 1``.
+            If ``max_span_lines`` is provided and not ``>= 1``, or
+            ``errors`` or ``encoding`` is not one of the supported ones.
         OSError
             If the file cannot be opened or read.
         """
-        _validate_span_lines(max_span_lines)
-        return _wrap_match(
-            self._rust_pattern.match(_to_str_path(file_path), max_span_lines)
+        encoding = _validate_scan_args(max_span_lines, errors=errors, encoding=encoding)
+        return self._rust_pattern.match(
+            file_path, max_span_lines, errors=errors, encoding=encoding
         )
 
     def findall(
         self,
         file_path: _PathLike,
         max_span_lines: Optional[int] = None,
+        *,
+        threads: int = 1,
+        max_memory: Optional[int] = None,
+        errors: str = "strict",
+        encoding: str = "utf-8",
     ) -> Union[List[Optional[str]], List[Tuple[Optional[str], ...]]]:
         """
         Return all non-overlapping matches in the file.
 
         Parameters
         ----------
-        file_path : str or pathlib.Path
+        file_path : str or os.PathLike
             Path to the target file.
         max_span_lines : int or None, optional
+            See :meth:`search`.
+        threads : int, optional
+            Threads used to search the file; ``0`` means one per CPU.
+            Takes effect when the file is read in blocks: with
+            ``max_span_lines``, or a pattern that cannot span many
+            lines. Defaults to ``1``.
+        max_memory : int or None, optional
+            Soft limit, in bytes, on the file text held in memory at once
+            when it is read in blocks, shared between the threads.
+        errors : {"strict", "replace"}, optional
+            See :meth:`search`.
+        encoding : str, optional
             See :meth:`search`.
 
         Returns
         -------
         list
             If the pattern has no capturing groups, a list of match
-            strings. Otherwise, a list of tuples containing the captured
-            groups (non-participating groups are ``None``).
+            strings. With one group, a list of that group's text. With
+            more, a list of tuples of the groups. A group that did not
+            participate is ``None``.
 
         Raises
         ------
         ValueError
-            If ``max_span_lines`` is provided and not ``>= 1``.
+            If an argument is out of range.
         OSError
             If the file cannot be opened or read.
         """
-        _validate_span_lines(max_span_lines)
-        return _post_process_findall(
-            self._rust_pattern.findall(_to_str_path(file_path), max_span_lines)
+        encoding = _validate_scan_args(max_span_lines, threads, max_memory, errors, encoding)
+        return self._rust_pattern.findall(
+            file_path,
+            max_span_lines,
+            threads=threads,
+            max_memory=max_memory,
+            errors=errors,
+            encoding=encoding,
         )
 
     def finditer(
         self,
         file_path: _PathLike,
         max_span_lines: Optional[int] = None,
+        *,
+        threads: int = 1,
+        max_memory: Optional[int] = None,
+        errors: str = "strict",
+        encoding: str = "utf-8",
     ) -> Iterator[Match]:
         """
         Iterate lazily over all non-overlapping matches in the file.
 
         Parameters
         ----------
-        file_path : str or pathlib.Path
+        file_path : str or os.PathLike
             Path to the target file.
         max_span_lines : int or None, optional
+            See :meth:`search`.
+        threads : int, optional
+            See :meth:`findall`.
+        max_memory : int or None, optional
+            See :meth:`findall`.
+        errors : {"strict", "replace"}, optional
+            See :meth:`search`.
+        encoding : str, optional
             See :meth:`search`.
 
         Returns
@@ -238,13 +280,18 @@ class Pattern:
         Raises
         ------
         ValueError
-            If ``max_span_lines`` is provided and not ``>= 1``.
+            If an argument is out of range.
         OSError
             If the file cannot be opened.
         """
-        _validate_span_lines(max_span_lines)
-        return _MatchIterator(
-            self._rust_pattern.finditer(_to_str_path(file_path), max_span_lines)
+        encoding = _validate_scan_args(max_span_lines, threads, max_memory, errors, encoding)
+        return self._rust_pattern.finditer(
+            file_path,
+            max_span_lines,
+            threads=threads,
+            max_memory=max_memory,
+            errors=errors,
+            encoding=encoding,
         )
 
     def __repr__(self) -> str:

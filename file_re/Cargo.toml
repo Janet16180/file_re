@@ -1,6 +1,6 @@
 [package]
 name = "file_re"
-version = "2.0.1"
+version = "3.0.0"
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -9,7 +9,18 @@ name = "file_re"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = "0.28.3"
-flate2 = "1.1.9"
-regex = "1.12.3"
-xz2 = "0.1.7"
+pyo3 = "0.30.1"
+# zlib-rs is the fastest inflate that is still pure Rust.
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+regex-automata = "0.4.19"
+memchr = "2.8.3"
+bytecount = { version = "0.6.9", features = ["runtime-dispatch-simd"] }
+liblzma = "0.4.9"
+regex-syntax = "0.8.12"
+aho-corasick = "1.1.5"
+bzip2 = "0.6"
+zstd = "0.13"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

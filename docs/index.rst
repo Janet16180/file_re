@@ -12,9 +12,13 @@ Highlights
 
 - ``search``, ``match``, ``findall``, ``finditer``, and ``compile`` with the
   same shape as :mod:`re`.
+- ``scan`` to look for several named patterns in one pass over the file.
+- ``threads=`` to read and search a large file in parallel.
+- Line numbers, whole lines and byte offsets on every match.
+- ``encoding=`` for UTF-8, ASCII, Latin-1 and Windows-1252 files.
 - A ``max_span_lines`` knob: ``None`` for full-file scans, ``1`` for
   line-by-line streaming, and ``N`` for a sliding N-line window.
-- Transparent ``.gz`` and ``.xz`` decompression.
+- Transparent ``.gz``, ``.xz``, ``.zst`` and ``.bz2`` decompression.
 - Proper :class:`re.Match` semantics, including ``None`` for
   non-participating groups.
 - GIL is released during IO and regex work, so ``file_re`` plays well with
@@ -34,6 +38,7 @@ Highlights
    guides/large_files
    guides/flags
    guides/migration_1_to_2
+   guides/migration_2_to_3
 
 .. toctree::
    :maxdepth: 2

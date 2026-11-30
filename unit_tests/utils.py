@@ -1,7 +1,22 @@
-import os
 import gzip
 import lzma
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
+
+
+def run_script(source, *args, timeout=120):
+    """Run ``source`` in a fresh interpreter and return what it printed."""
+    done = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(source), *map(str, args)],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        cwd=Path(__file__).parent,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    return done.stdout
 
 
 def read_file(path):
