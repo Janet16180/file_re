@@ -27,7 +27,7 @@ from file_re import file_re
 from file_re._file_re import _set_block_adapt, _set_block_size
 from utils import run_script
 
-UTF8_ERROR = "stream did not contain valid UTF-8"
+UTF8_ERROR = r"invalid UTF-8 at byte \d+ \(line \d+\)"
 
 
 @pytest.fixture
@@ -66,22 +66,22 @@ def _drain(iterator):
 def test_error_comes_after_the_matches_before_it(tmp_path, small_blocks, threads, packed):
     path = tmp_path / "bad.txt"
     good = _file_with_bad_lines(path)
+    message = oracle.decode_error(path.read_bytes())
     if packed:
         packed_path = tmp_path / "bad.txt.gz"
         packed_path.write_bytes(gzip.compress(path.read_bytes()))
         path = packed_path
+    # Every match before the bad line, however the chunks are cut.
     before = [m.span() for m in re.finditer("o", good)]
     first, error = _drain(file_re.finditer("o", path, max_span_lines=1, threads=threads))
-    assert error == UTF8_ERROR
-    # Everything up to the chunk with the bad line in it.
-    assert first == before[: len(first)]
-    assert len(first) > len(before) - 20
+    assert error == message
+    assert first == before
     # A thread that fails further into the file must not make the threads
     # still working on earlier parts drop them. That needs unlucky timing,
     # so try many times.
     for _ in range(300 if threads > 1 else 3):
         spans, error = _drain(file_re.finditer("o", path, max_span_lines=1, threads=threads))
-        assert error == UTF8_ERROR
+        assert error == message
         assert spans == first
 
 
@@ -97,6 +97,9 @@ def test_iterator_is_finished_after_an_error(tmp_path, small_blocks, threads, na
     # `\n?` lets a match touch two lines, so that `n` is not narrowed to 1.
     pattern = r"line \d+\n?"
     compiled = re.compile(pattern)
+    window = 1 if n == 1 else 2
+    expected = [m.span() for m in oracle.finditer_until_error(compiled, plain.read_bytes(), window)]
+    assert expected == [m.span() for m in oracle.finditer(compiled, good, window)][: len(expected)]
     for make in (
         lambda: file_re.finditer(pattern, path, max_span_lines=n, threads=threads),
         lambda: (m for _, m in file_re.scan(path, {"a": pattern}, max_span_lines=n, threads=threads)),
@@ -106,12 +109,144 @@ def test_iterator_is_finished_after_an_error(tmp_path, small_blocks, threads, na
         with pytest.raises(OSError, match=UTF8_ERROR):
             for m in it:
                 spans.append(m.span())
-        expected = [m.span() for m in oracle.finditer(compiled, good, n)]
-        assert spans == expected[: len(spans)]
-        assert len(spans) > len(expected) - 12
+        assert spans == expected
         # The error ended the scan: nothing after it is reported, with
         # offsets that would be wrong.
         assert list(it) == []
+
+
+# -- text that does not decode ------------------------------------------------
+#
+# The scan yields exactly the matches that cannot depend on the bad line,
+# then raises with its position, wherever the chunks happen to be cut.
+
+# Pattern and the most lines a match of it can touch (None: unbounded).
+_DECODE_PATTERNS = [("hit", 1), (r"hit\n?\w*", 2), (r"hit\s+\w+", None)]
+
+
+def _bad_file(seed, lines=600):
+    rng = random.Random(seed)
+    out = [b"hit %d\n" % i if rng.random() < 0.5 else b"word %d\r\n" % i for i in range(lines)]
+    bad = rng.randrange(lines)
+    out[bad] = rng.choice([b"x \xff hit\n", b"hit \xc3(\n", b"\xe2\x82\n", b"caf\xc3\xa9 \x80\n"])
+    if rng.random() < 0.3:
+        # Valid text with non-ASCII characters before the bad line.
+        out[rng.randrange(bad + 1)] = "hit é ü 😀\n".encode()
+    return b"".join(out)
+
+
+def _window(bound, n):
+    if n is None:
+        return bound
+    return n if bound is None else min(n, bound)
+
+
+def _decided(m, text, raw, window):
+    """Whether a scan with this window yields `m` before its error."""
+    bad_line = raw.count(b"\n", 0, oracle.undecodable_at(raw))
+    return window is not None and oracle.lineno(text, m) - 1 + window - 1 < bad_line
+
+
+@pytest.mark.parametrize("block", [1, 7, 64, 256 * 1024])
+@pytest.mark.parametrize("threads", [1, 3])
+@pytest.mark.parametrize("n", [1, 2, 3, None])
+@pytest.mark.parametrize("packed", [False, True])
+def test_matches_before_undecodable_text(tmp_path, block, threads, n, packed):
+    previous = _set_block_size(block), _set_block_adapt(False)
+    try:
+        for seed in range(6):
+            raw = _bad_file(seed)
+            path = tmp_path / ("bad.txt.gz" if packed else "bad.txt")
+            path.write_bytes(gzip.compress(raw) if packed else raw)
+            message = oracle.decode_error(raw)
+            text = oracle.normalize(raw, "replace")
+            for pattern, bound in _DECODE_PATTERNS:
+                compiled = re.compile(pattern)
+                window = _window(bound, n)
+                expected = [m.span() for m in oracle.finditer_until_error(compiled, raw, window)]
+                case = (seed, pattern)
+
+                spans, error = _drain(
+                    file_re.finditer(pattern, path, max_span_lines=n, threads=threads)
+                )
+                assert (spans, error) == (expected, message), case
+
+                with pytest.raises(OSError) as info:
+                    file_re.findall(pattern, path, max_span_lines=n, threads=threads)
+                assert str(info.value) == message, case
+
+                if expected:
+                    found = file_re.search(pattern, path, max_span_lines=n)
+                    assert found is not None and found.span() == expected[0], case
+                else:
+                    with pytest.raises(OSError, match=re.escape(message)):
+                        file_re.search(pattern, path, max_span_lines=n)
+
+                start_decided = window is not None and window - 1 < raw.count(
+                    b"\n", 0, oracle.undecodable_at(raw)
+                )
+                if start_decided:
+                    want = oracle.match(compiled, text, window)
+                    got = file_re.match(pattern, path, max_span_lines=n)
+                    assert (got and got.span()) == (want and want.span()), case
+                else:
+                    with pytest.raises(OSError, match=re.escape(message)):
+                        file_re.match(pattern, path, max_span_lines=n)
+
+            # scan: one window for all patterns, the widest they need.
+            names = [p for p, _ in _DECODE_PATTERNS[:2]]
+            window = _window(2, n)
+            want = [
+                (name, m.span())
+                for name, m in oracle.scan({p: re.compile(p) for p in names}, text, window)
+                if _decided(m, text, raw, window)
+            ]
+            got = []
+            with pytest.raises(OSError) as info:
+                for name, m in file_re.scan(
+                    path, {p: p for p in names}, max_span_lines=n, threads=threads
+                ):
+                    got.append((name, m.span()))
+            assert (got, str(info.value)) == (want, message), seed
+    finally:
+        _set_block_size(previous[0])
+        _set_block_adapt(previous[1])
+
+
+@pytest.mark.parametrize(
+    "data, encoding, message",
+    [
+        (b"hit\ninvalid: \xff\n", "utf-8", "invalid UTF-8 at byte 13 (line 2)"),
+        (b"\xffhit\n", "utf-8", "invalid UTF-8 at byte 0 (line 1)"),
+        (b"hit\r\n" * 3 + b"x\xff\r\n", "utf-8", "invalid UTF-8 at byte 16 (line 4)"),
+        (b"hit\nhit \xe2\x82", "utf-8", "invalid UTF-8 at byte 8 (line 2)"),
+        (b"hit\ncaf\xe9\n", "ascii", "invalid ASCII at byte 7 (line 2)"),
+        (b"hit\n\x80 ok\n\x81\n", "cp1252", "invalid Windows-1252 at byte 9 (line 3)"),
+    ],
+)
+def test_undecodable_message_has_position(tmp_path, data, encoding, message):
+    path = tmp_path / "bad.txt"
+    path.write_bytes(data)
+    assert oracle.decode_error(data, encoding) == message
+    spans, error = _drain(file_re.finditer("hit", path, max_span_lines=1, encoding=encoding))
+    assert error == message
+    expected = oracle.finditer_until_error(re.compile("hit"), data, 1, encoding)
+    assert spans == [m.span() for m in expected]
+    # Text that does not decode is never an error with errors="replace".
+    assert file_re.findall("hit", path, encoding=encoding, errors="replace")
+
+
+def test_window_drops_matches_that_could_reach_the_bad_line(tmp_path):
+    # `a(?:\nb)?` on line 0 would be "a\nb" if line 1 were "b", so with a
+    # two-line window it is not decided before the bad line.
+    path = tmp_path / "bad.txt"
+    path.write_bytes(b"a\n\xff\n")
+    spans, error = _drain(file_re.finditer(r"a(?:\nb)?", path))
+    assert (spans, error) == ([], "invalid UTF-8 at byte 2 (line 2)")
+    # One line further away it is decided.
+    path.write_bytes(b"a\nc\n\xff\n")
+    spans, error = _drain(file_re.finditer(r"a(?:\nb)?", path))
+    assert (spans, error) == ([(0, 1)], "invalid UTF-8 at byte 4 (line 3)")
 
 
 # -- worker threads that die -------------------------------------------------
@@ -298,7 +433,10 @@ def test_errors_in_the_data_are_plain_oserror(tmp_path):
     bad_text.write_bytes(b"ok\n\xff\n")
     bad_gz = tmp_path / "bad.gz"
     bad_gz.write_bytes(b"this is not gzip")
-    for path, message in [(bad_text, UTF8_ERROR), (bad_gz, "invalid gzip header")]:
+    for path, message in [
+        (bad_text, "invalid UTF-8 at byte 3 (line 2)"),
+        (bad_gz, "invalid gzip header"),
+    ]:
         with pytest.raises(OSError) as info:
             file_re.findall("x", path)
         assert type(info.value) is OSError

@@ -26,7 +26,10 @@
 //! matches before more of the file is read; nothing runs between rounds.
 //!
 //! An error ends the scan, after the matches of the chunks before the one
-//! it happened in. That includes a worker thread that panics: the round
+//! it happened in. Text that cannot be decoded is the exception: its chunk
+//! is cut short (see [`prepare`]) and the error comes after the matches
+//! that are decided before that text, wherever chunks happen to be cut.
+//! A worker thread that panics also ends the scan: the round
 //! still ends, because every channel closes when the threads at its other
 //! end are gone, and the chunk the worker had is reported as an error
 //! instead of being left out.
@@ -51,7 +54,7 @@
 //! at all, and each match records where it is relative to its core.
 
 use crate::chunk::{
-    count_chars, prepare, Chunk, Encoding, Place, RangeSource, RawChunk, RawReader,
+    count_chars, prepare, Chunk, Encoding, Place, RangeSource, RawChunk, RawReader, Undecodable,
 };
 use crate::read_file::Opened;
 use crate::scanner::{lines_touched, Cursor, Hits, Pieces, Repair, Scan};
@@ -256,6 +259,8 @@ struct Scanned {
     /// How much of the file the core is.
     core: Place,
     last: bool,
+    /// The chunk was cut short here; the scan ends after it.
+    undecodable: Option<Undecodable>,
     /// The chunk itself, when the matches share it or it may have to be
     /// searched again and cannot be read again.
     chunk: Option<Chunk>,
@@ -350,7 +355,7 @@ impl Shared<'_> {
         caps: &mut [Scratch],
         rereadable: bool,
     ) -> io::Result<(Outcome, Option<Vec<u8>>)> {
-        let chunk = prepare(raw, self.lossy, self.encoding)?;
+        let chunk = prepare(raw, self.lossy, self.encoding, self.max_lines)?;
         if no_match_possible(self.union, &chunk) {
             let scanned = Scanned {
                 len: chunk.data().len(),
@@ -358,6 +363,7 @@ impl Shared<'_> {
                 core_end: chunk.core_end,
                 core: chunk.core,
                 last: chunk.last,
+                undecodable: chunk.undecodable,
                 chunk: None,
                 pats: Vec::new(),
             };
@@ -402,6 +408,7 @@ impl Shared<'_> {
             core_end: chunk.core_end,
             core: chunk.core,
             last: chunk.last,
+            undecodable: chunk.undecodable,
             chunk: None,
             pats,
         };
@@ -415,7 +422,12 @@ impl Shared<'_> {
     }
 
     fn report(&self, seq: usize, outcome: io::Result<Outcome>, tx: &SyncSender<Report>) -> bool {
-        if outcome.is_err() {
+        let ends_scan = match &outcome {
+            Err(_) => true,
+            Ok(Outcome::Scanned(scanned)) => scanned.undecodable.is_some(),
+            Ok(Outcome::Empty) => false,
+        };
+        if ends_scan {
             self.stop_at.fetch_min(seq, Ordering::Relaxed);
         }
         tx.send((seq, outcome)).is_ok()
@@ -658,7 +670,7 @@ impl Engine {
             reader.recycle(buf);
         }
         match reader.next_chunk()? {
-            Some(raw) => prepare(raw, self.lossy, self.encoding).map(Some),
+            Some(raw) => prepare(raw, self.lossy, self.encoding, self.max_lines).map(Some),
             None => {
                 self.eof = true;
                 Ok(None)
@@ -671,6 +683,16 @@ impl Engine {
         let Some(chunk) = self.read_prepared()? else {
             return Ok(());
         };
+        let failure = chunk.undecodable.map(|u| u.error(self.base));
+        self.start_inline(chunk);
+        if let Some(e) = failure {
+            self.fail(e);
+        }
+        Ok(())
+    }
+
+    /// Start scanning a chunk read on this thread.
+    fn start_inline(&mut self, chunk: Chunk) {
         if no_match_possible(self.union.as_ref(), &chunk) {
             // Same bookkeeping as for a chunk every pattern searched in
             // vain, without searching.
@@ -684,14 +706,14 @@ impl Engine {
             if pool.len() < self.pool_cap {
                 pool.push(chunk.into_buffer());
             }
-            return Ok(());
+            return;
         }
         let chunk = self.place(chunk);
         if self.threads > 1 && self.regs.len() > 1 {
             // A single chunk (whole-file mode): spread the patterns.
             let pats = self.scan_patterns_in_parallel(&chunk);
             self.cur = Some(ChunkState { chunk: None, pats });
-            return Ok(());
+            return;
         }
         let pats = (0..self.regs.len())
             .map(|p| PatState {
@@ -705,7 +727,6 @@ impl Engine {
             pats,
         });
         self.refill();
-        Ok(())
     }
 
     /// Search one shared chunk with every pattern, using up to `threads`
@@ -764,6 +785,13 @@ impl Engine {
         let Some(chunk) = self.read_prepared()? else {
             return Ok(None);
         };
+        if let Some(undecodable) = chunk.undecodable {
+            if chunk.core_start >= chunk.core_end {
+                // The start of the file is not decided before the text
+                // that cannot be decoded.
+                return Err(undecodable.error(self.base));
+            }
+        }
         let chunk = self.place(chunk);
         self.eof = true;
         let mut cursor = Cursor::new(&chunk, 0, 0);
@@ -990,7 +1018,13 @@ impl Engine {
                     overlap = overlap.saturating_add(scanned.len.saturating_sub(scanned.core_end));
                     let lo = ranges.0.saturating_add(wide(seq).saturating_mul(ranges.1));
                     let range = lo..lo.saturating_add(ranges.1);
+                    let failure = scanned.undecodable.map(|u| u.error(self.base));
                     if let Err(e) = self.queue_scanned(*scanned, range) {
+                        self.fail(e);
+                        return Ok(());
+                    }
+                    if let Some(e) = failure {
+                        // Chunks after this one were not wanted.
                         self.fail(e);
                         return Ok(());
                     }
@@ -1040,6 +1074,7 @@ impl Engine {
             core_end,
             core: core_size,
             last,
+            undecodable: _,
             chunk,
             pats,
         } = scanned;
@@ -1098,7 +1133,8 @@ impl Engine {
                             let raw = source
                                 .read_range(range.start, range.end, buf)?
                                 .map_err(|_| thread_error())?;
-                            let mut again = prepare(raw, self.lossy, self.encoding)?;
+                            let mut again =
+                                prepare(raw, self.lossy, self.encoding, self.max_lines)?;
                             again.base = base;
                             chunk.insert(Arc::new(again))
                         }

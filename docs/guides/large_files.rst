@@ -382,6 +382,29 @@ Damaged compressed data and invalid UTF-8 (below) raise a plain
 :class:`OSError`. An iterator raises the error when it reaches the place
 in the file, after the matches before it, and is finished afterwards.
 
+Pipes and files that are still being written
+--------------------------------------------
+
+file_re reads a file to its end. A named pipe (FIFO), ``/dev/stdin`` or
+process substitution such as ``<(zcat a.gz b.gz)`` works as long as the
+program writing to it finishes, because the scan ends when the writer
+closes the pipe.
+
+Following a source that keeps running is not supported: a pipe whose
+writer stays open, or a log that is still growing (``tail -f``). file_re
+reads in blocks of 256 KiB and does not search a block until it is full
+or the input has ended, so a matching line can wait until enough text
+arrives after it, or until the writer exits. To watch live output, read
+it line by line with :mod:`re`::
+
+   import re
+
+   pattern = re.compile(r"ERROR: (\w+)")
+   with open("/tmp/live.fifo", encoding="utf-8") as stream:
+       for line in stream:
+           if m := pattern.search(line):
+               print(m.group(1))
+
 Encodings and files that are not valid UTF-8
 --------------------------------------------
 
@@ -407,3 +430,31 @@ undefined. ``"latin-1"`` defines every byte, so it never fails. Pass
 ``errors="replace"`` to read each invalid sequence as U+FFFD instead, as
 ``open(path, errors="replace")`` does. Character offsets then refer to
 the decoded text; the byte offsets still point at the original bytes.
+
+The message says where the first such byte is, as a byte offset (counted
+like :meth:`Match.byte_start`, so in the decompressed data for a
+compressed file) and a line number::
+
+   OSError: invalid UTF-8 at byte 400000 (line 100001)
+
+so ``sed -n 100001p app.log`` shows the line.
+
+What comes before the error does not depend on how the file is read in
+blocks or on ``threads``:
+
+- ``finditer`` and ``scan`` yield every match that cannot depend on the
+  bad line, then raise. With one-line matches (``max_span_lines=1``, or
+  any pattern that cannot cross a line end) that is every match on the
+  lines before it. With a window of ``n`` lines, a match that starts on
+  one of the ``n - 1`` lines just before the bad line is left out, since
+  its window reaches the bad line and the match could have run into it.
+  For example, ``a(?:\nb)?`` on ``"a\n"`` followed by a bad line yields
+  nothing: had the bad line been ``b``, the match would have been
+  ``"a\nb"``.
+- ``search`` returns the first of those matches, and raises only if there
+  is none. ``match`` returns its result if the start of the file is
+  decided before the bad line, and raises otherwise.
+- ``findall`` raises: it returns all matches or none.
+- A file read whole (a pattern that can span any number of lines with
+  ``max_span_lines=None``) decides nothing before the whole file is
+  read, so the error comes before any match.

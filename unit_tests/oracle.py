@@ -19,6 +19,11 @@ Rules (see ``file_re/src/scanner.rs``):
   ``bytes.decode("utf-8", "replace")`` decodes it.
 * With ``encoding`` the bytes are decoded the way
   ``bytes.decode(encoding, errors)`` decodes them.
+* Without ``errors="replace"``, bytes that do not decode on line ``B``
+  end the scan with an error (see :func:`decode_error`), after the matches
+  that start on a line ``L`` with ``L + n - 1 < B``: those whose window
+  ends before line ``B``, so that its content cannot change them. In
+  whole-file mode nothing comes before the error.
 * ``scan`` matches every pattern independently and merges the results by
   start position; patterns that match at the same position are reported
   in the order they were given.
@@ -292,6 +297,47 @@ def findall(pattern, text, n=None) -> List:
         else:
             out.append(m.groups())
     return out
+
+
+_ENCODING_NAMES = {
+    "utf-8": "UTF-8",
+    "ascii": "ASCII",
+    "latin-1": "Latin-1",
+    "cp1252": "Windows-1252",
+}
+
+
+def undecodable_at(raw: bytes, encoding: str = "utf-8") -> Optional[int]:
+    """Offset of the first byte of ``raw`` that does not decode, if any."""
+    try:
+        raw.decode(encoding)
+    except UnicodeDecodeError as exc:
+        return exc.start
+    return None
+
+
+def decode_error(raw: bytes, encoding: str = "utf-8") -> Optional[str]:
+    """The message of the error a strict scan of ``raw`` ends with."""
+    at = undecodable_at(raw, encoding)
+    if at is None:
+        return None
+    line_number = raw.count(b"\n", 0, at) + 1
+    return f"invalid {_ENCODING_NAMES[encoding]} at byte {at} (line {line_number})"
+
+
+def finditer_until_error(pattern, raw: bytes, n=None, encoding: str = "utf-8"):
+    """The matches a strict scan of ``raw`` yields before its error.
+
+    ``n`` is the window the scan really uses, after narrowing (``None`` for
+    whole-file mode)."""
+    text = normalize(raw, "replace", encoding)
+    at = undecodable_at(raw, encoding)
+    if at is None:
+        return list(finditer(pattern, text, n))
+    if n is None:
+        return []
+    bad_line = raw.count(b"\n", 0, at)
+    return [m for m in finditer(pattern, text, n) if lineno(text, m) - 1 + n - 1 < bad_line]
 
 
 def scan(patterns, text, n=None):

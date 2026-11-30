@@ -95,7 +95,9 @@ text of the message has to change.
 
 Errors in the data itself (bytes that are not valid UTF-8, a damaged
 compressed stream) are still a plain :class:`OSError` with a message and
-no ``errno``.
+no ``errno``. For text that cannot be decoded the message changed from
+``stream did not contain valid UTF-8`` to one that says where the first
+bad byte is: ``invalid UTF-8 at byte 400000 (line 100001)``.
 
 ``Match`` is implemented in Rust
 --------------------------------
@@ -149,7 +151,8 @@ Matches, groups and offsets do not change. Two things you can observe:
   the bad bytes, and ``finditer`` yields the matches before them and then
   raises :class:`OSError`. ``findall`` still raises. The error ends the
   iteration: asking the iterator for more afterwards raises
-  :class:`StopIteration`.
+  :class:`StopIteration`. See *Encodings and files that are not valid
+  UTF-8* in :doc:`large_files` for exactly which matches come first.
 
 Patterns with no bound, such as ``\s+``, ``[^x]+`` or anything with
 :data:`re.DOTALL` and ``.*``, are scanned over the whole file as before.

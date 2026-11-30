@@ -76,6 +76,35 @@ pub struct Chunk {
     /// Every byte is ASCII, so byte and character offsets coincide.
     pub ascii: bool,
     origin: Origin,
+    /// Set when the chunk was cut short at text that cannot be decoded (see
+    /// [`prepare`]). The scan has to end with an error after this chunk.
+    pub undecodable: Option<Undecodable>,
+}
+
+/// Where the first byte that cannot be decoded is, relative to the start
+/// of the core of the chunk it was found in.
+#[derive(Clone, Copy, Debug)]
+pub struct Undecodable {
+    encoding: Encoding,
+    /// Bytes of the file as stored.
+    stored: usize,
+    /// Line terminators.
+    lines: usize,
+}
+
+impl Undecodable {
+    /// The error to raise, given where the chunk's core is in the file.
+    pub fn error(self, base: Place) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid {} at byte {} (line {})",
+                self.encoding.name(),
+                base.bytes.saturating_add(self.stored),
+                base.lines.saturating_add(self.lines).saturating_add(1),
+            ),
+        )
+    }
 }
 
 /// A position in the file, or the size of a part of it, in the three units
@@ -126,7 +155,7 @@ enum Decoded {
 }
 
 /// The encodings a file can be read as.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoding {
     Utf8,
     Ascii,
@@ -176,11 +205,12 @@ impl Encoding {
         }
     }
 
-    fn invalid(self) -> io::Error {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("stream did not contain valid {}", self.name()),
-        )
+    /// Offset of the first byte of `text` that does not decode.
+    fn first_undecodable(self, text: &[u8]) -> Option<usize> {
+        match self {
+            Self::Utf8 => std::str::from_utf8(text).err().map(|e| e.valid_up_to()),
+            _ => text.iter().position(|byte| self.decode(*byte).is_none()),
+        }
     }
 }
 
@@ -629,13 +659,9 @@ fn repair_utf8(text: &[u8], split: usize) -> (String, usize, Vec<(usize, usize)>
 
 /// Decode text in a single-byte encoding. Returns the text as UTF-8 and
 /// where the offset `split` ended up. Bytes the encoding does not define
-/// become U+FFFD with `lossy` and are an error without.
-fn transcode(
-    text: &[u8],
-    split: usize,
-    encoding: Encoding,
-    lossy: bool,
-) -> io::Result<(String, usize)> {
+/// become U+FFFD; without `errors="replace"`, [`prepare`] has already cut
+/// the text short before the first of them.
+fn transcode(text: &[u8], split: usize, encoding: Encoding) -> io::Result<(String, usize)> {
     let mut decoded = String::new();
     decoded
         .try_reserve(text.len().saturating_add(text.len() / 2))
@@ -646,11 +672,11 @@ fn transcode(
             new_split = decoded.len();
         }
         for byte in part {
-            match encoding.decode(*byte) {
-                Some(c) => decoded.push(c),
-                None if lossy => decoded.push(char::REPLACEMENT_CHARACTER),
-                None => return Err(encoding.invalid()),
-            }
+            decoded.push(
+                encoding
+                    .decode(*byte)
+                    .unwrap_or(char::REPLACEMENT_CHARACTER),
+            );
         }
     }
     Ok((decoded, new_split))
@@ -658,8 +684,23 @@ fn transcode(
 
 /// Turn raw bytes into searchable text: `\r\n` becomes `\n` and the bytes
 /// are decoded to UTF-8. With `lossy`, what cannot be decoded is replaced
-/// by U+FFFD instead of being an error.
-pub fn prepare(raw: RawChunk, lossy: bool, encoding: Encoding) -> io::Result<Chunk> {
+/// by U+FFFD.
+///
+/// Without `lossy`, a chunk with text that cannot be decoded is cut short
+/// so that it holds only what can be decided without the line that text
+/// is on (line `B`): with a window of `n` lines, the core keeps the matches
+/// that start on lines before `B - n + 1`, whose windows end before `B`.
+/// The data ends where line `B` starts, so it has the same shape as any
+/// other chunk that is not the last. The chunk records where the text is,
+/// and the scan ends with an error once its matches are handed out.
+/// `max_lines` is `None` in whole-file mode, where nothing is decided
+/// before the whole file is.
+pub fn prepare(
+    raw: RawChunk,
+    lossy: bool,
+    encoding: Encoding,
+    max_lines: Option<usize>,
+) -> io::Result<Chunk> {
     let RawChunk {
         mut buf,
         mut skip,
@@ -667,29 +708,57 @@ pub fn prepare(raw: RawChunk, lossy: bool, encoding: Encoding) -> io::Result<Chu
         lead,
         core_end,
     } = raw;
-    let last = core_end.is_none();
-    let stored_core = core_end.unwrap_or(len - skip) - lead;
+    let mut last = core_end.is_none();
+    let mut stored_core = core_end.unwrap_or(len - skip) - lead;
     let mut origin = Origin::default();
     let text = &mut buf[skip..len];
     let (text_len, mut core_end) = normalize_crlf(text, core_end.unwrap_or(0), &mut origin.dropped);
     let mut len = skip + text_len;
     let text = &buf[skip..len];
     // ASCII is the same in every encoding.
-    let ascii = text.is_ascii();
+    let mut ascii = text.is_ascii();
+    let mut undecodable = None;
+    if let Some(bad) = (!ascii && !lossy)
+        .then(|| encoding.first_undecodable(text))
+        .flatten()
+    {
+        // A line terminator always decodes, so the look-behind byte is
+        // before `bad` and `line_start >= lead`.
+        let line_start = memrchr(b'\n', &text[..bad]).map_or(0, |i| i + 1);
+        let decided = match max_lines {
+            Some(n) => memrchr_iter(b'\n', &text[..line_start])
+                .nth(n - 1)
+                .map_or(lead, |i| i + 1)
+                .max(lead),
+            None => lead,
+        };
+        // Offsets in `text` are after `\r\n` normalisation.
+        let stored = |at: usize| at + origin.dropped.partition_point(|nl| *nl < at) - lead;
+        undecodable = Some(Undecodable {
+            encoding,
+            stored: stored(bad),
+            lines: bytecount::count(&text[lead..bad], b'\n'),
+        });
+        core_end = if last { decided } else { core_end.min(decided) };
+        stored_core = stored(core_end);
+        last = false;
+        len = skip + line_start;
+        ascii = buf[skip..len].is_ascii();
+    }
+    let text = &buf[skip..len];
     if !ascii {
         let split = if last { text.len() } else { core_end };
         let decoded = if encoding != Encoding::Utf8 {
-            let (decoded, new_split) = transcode(text, split, encoding, lossy)?;
+            let (decoded, new_split) = transcode(text, split, encoding)?;
             origin.decoded = Decoded::ByteWise;
             Some((decoded, new_split))
-        } else if std::str::from_utf8(text).is_ok() {
+        } else if !lossy || std::str::from_utf8(text).is_ok() {
+            // Without `lossy` the text was checked above.
             None
-        } else if lossy {
+        } else {
             let (repaired, new_split, points) = repair_utf8(text, split);
             origin.decoded = Decoded::Repaired(points);
             Some((repaired, new_split))
-        } else {
-            return Err(encoding.invalid());
         };
         if let Some((decoded, new_split)) = decoded {
             core_end = new_split;
@@ -722,5 +791,6 @@ pub fn prepare(raw: RawChunk, lossy: bool, encoding: Encoding) -> io::Result<Chu
         last,
         ascii,
         origin,
+        undecodable,
     })
 }
